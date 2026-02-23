@@ -59,7 +59,7 @@ function extractUserMessagesForTurn(prompt: LanguageModelV3Message[]): LanguageM
   return collected.reverse();
 }
 
-function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): string {
+export function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): string {
   switch (output.type) {
     case 'text':
       return output.value;
@@ -84,6 +84,41 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): string
     default:
       return '';
   }
+}
+
+function isSuccessfulToolOutput(output: LanguageModelV3ToolResultOutput): boolean {
+  return (
+    output.type !== 'execution-denied' &&
+    output.type !== 'error-text' &&
+    output.type !== 'error-json'
+  );
+}
+
+export interface PromptToolResult {
+  toolCallId: string;
+  toolName: string;
+  output: string;
+  success: boolean;
+}
+
+export function extractPromptToolResults(prompt: LanguageModelV3Message[]): PromptToolResult[] {
+  const results: PromptToolResult[] = [];
+
+  for (const message of prompt) {
+    if (message.role !== 'assistant' && message.role !== 'tool') continue;
+
+    for (const part of message.content) {
+      if (part.type !== 'tool-result') continue;
+      results.push({
+        toolCallId: String(part.toolCallId),
+        toolName: part.toolName,
+        output: formatToolResultOutput(part.output),
+        success: isSuccessfulToolOutput(part.output),
+      });
+    }
+  }
+
+  return results;
 }
 
 function buildTranscript(

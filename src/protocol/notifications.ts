@@ -51,6 +51,33 @@ export interface ItemCompletedNotification {
   };
 }
 
+export type RawResponseItem =
+  | {
+      type: 'function_call';
+      name: string;
+      arguments: string;
+      call_id: string;
+      id?: string | null;
+    }
+  | {
+      type: 'function_call_output';
+      call_id: string;
+      output: string;
+    }
+  | {
+      type: string;
+      [key: string]: unknown;
+    };
+
+export interface RawResponseItemCompletedNotification {
+  method: 'rawResponseItem/completed';
+  params: {
+    threadId: string;
+    turnId: string;
+    item: RawResponseItem;
+  };
+}
+
 // ============ Delta Notifications (Streaming) ============
 
 export interface AgentMessageDeltaNotification {
@@ -203,6 +230,7 @@ export type ServerNotification =
   | TurnCompletedNotification
   | ItemStartedNotification
   | ItemCompletedNotification
+  | RawResponseItemCompletedNotification
   | AgentMessageDeltaNotification
   | LegacyAgentMessageDeltaNotification
   | ReasoningTextDeltaNotification

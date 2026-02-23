@@ -129,5 +129,43 @@ describe('StreamEmitter', () => {
         sessionId: 'thread-abc-123',
       });
     });
+
+    test('maps tool-calls finish status to unified tool-calls finish reason', () => {
+      const { controller, enqueued } = createMockController();
+      const emitter = new StreamEmitter(controller, {
+        threadId: 'thread-abc-123',
+        turnId: 'turn-1',
+        modelId: 'codex',
+      });
+
+      emitter.emitFinish('tool-calls');
+
+      const finish = enqueued.find((p) => p.type === 'finish') as {
+        type: string;
+        finishReason: { unified: string; raw?: string };
+      };
+      expect(finish).toBeDefined();
+      expect(finish.finishReason.unified).toBe('tool-calls');
+    });
+  });
+
+  describe('emitToolCall', () => {
+    test('supports providerExecuted=false for client-executed tool bridges', () => {
+      const { controller, enqueued } = createMockController();
+      const emitter = new StreamEmitter(controller, {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        modelId: 'codex',
+      });
+
+      emitter.emitToolCall('call-1', 'echo_json', '{\"value\":\"hello\"}', false, false);
+
+      const toolCall = enqueued.find((p) => p.type === 'tool-call') as {
+        type: string;
+        providerExecuted?: boolean;
+      };
+      expect(toolCall).toBeDefined();
+      expect(toolCall.providerExecuted).toBe(false);
+    });
   });
 });

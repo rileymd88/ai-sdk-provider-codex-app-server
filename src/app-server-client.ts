@@ -7,9 +7,11 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import type {
   JSONRPCRequest,
+  JSONRPCServerRequest,
   JSONRPCResponse,
   JSONRPCError,
   JSONRPCNotification,
+  RequestId,
   InitializeParams,
   InitializeResult,
   ThreadStartParams,
@@ -30,6 +32,7 @@ type PendingRequest = {
 };
 
 type NotificationHandler = (params: unknown) => void;
+type RequestHandler = (request: JSONRPCServerRequest) => void | Promise<void>;
 
 const DEFAULT_REQUEST_TIMEOUT = 60_000; // 60 seconds
 
@@ -40,6 +43,7 @@ export class AppServerClient {
   private process: ChildProcess | null = null;
   private pendingRequests = new Map<string | number, PendingRequest>();
   private notificationHandlers = new Map<string, Set<NotificationHandler>>();
+  private requestHandlers = new Map<string, Set<RequestHandler>>();
   private initialized = false;
   private starting: Promise<void> | null = null;
   private logger: Logger;
@@ -114,7 +118,11 @@ export class AppServerClient {
     const rl = createInterface({ input: this.process.stdout });
     rl.on('line', (line) => {
       try {
-        const msg = JSON.parse(line) as JSONRPCResponse | JSONRPCError | JSONRPCNotification;
+        const msg = JSON.parse(line) as
+          | JSONRPCResponse
+          | JSONRPCError
+          | JSONRPCNotification
+          | JSONRPCServerRequest;
         this.handleMessage(msg);
       } catch (err) {
         this.logger.error(`Failed to parse JSON line: ${line}`);
@@ -146,6 +154,9 @@ export class AppServerClient {
         name: 'ai-sdk-provider-codex-app-server',
         title: 'AI SDK Codex App Server Provider',
         version: '1.0.0',
+      },
+      experimentalCapabilities: {
+        dynamicToolCall: true,
       },
     };
 
@@ -218,7 +229,7 @@ export class AppServerClient {
     this.send(message);
   }
 
-  private send(message: JSONRPCRequest | JSONRPCNotification): void {
+  private send(message: JSONRPCRequest | JSONRPCNotification | JSONRPCResponse | JSONRPCError): void {
     if (!this.process?.stdin) {
       throw new Error('Cannot send: process not started');
     }
@@ -227,8 +238,14 @@ export class AppServerClient {
     this.process.stdin.write(line);
   }
 
-  private handleMessage(msg: JSONRPCResponse | JSONRPCError | JSONRPCNotification): void {
-    // Check if this is a response to a pending request
+  private handleMessage(
+    msg: JSONRPCResponse | JSONRPCError | JSONRPCNotification | JSONRPCServerRequest
+  ): void {
+    if ('method' in msg && 'id' in msg && msg.id !== undefined) {
+      this.handleServerRequest(msg);
+      return;
+    }
+
     if ('id' in msg && msg.id !== undefined) {
       const pending = this.pendingRequests.get(msg.id);
       if (pending) {
@@ -246,7 +263,6 @@ export class AppServerClient {
       return;
     }
 
-    // This is a notification
     if ('method' in msg) {
       this.logger.debug(`Notification received: ${msg.method}`);
       const handlers = this.notificationHandlers.get(msg.method);
@@ -262,6 +278,42 @@ export class AppServerClient {
     }
   }
 
+  private handleServerRequest(request: JSONRPCServerRequest): void {
+    this.logger.debug(`Server request received: ${request.method} (${request.id})`);
+    const handlers = this.requestHandlers.get(request.method);
+    if (!handlers || handlers.size === 0) {
+      this.respondError(request.id, -32601, `Method not found: ${request.method}`);
+      return;
+    }
+
+    const iterator = handlers.values().next();
+    const handler = iterator.value;
+    if (!handler) {
+      this.respondError(request.id, -32601, `Method not found: ${request.method}`);
+      return;
+    }
+    Promise.resolve(handler(request)).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Request handler error for ${request.method}: ${message}`);
+      this.respondError(request.id, -32000, message);
+    });
+  }
+
+  respondSuccess(id: RequestId, result: unknown): void {
+    this.send({ id, result });
+  }
+
+  respondError(id: RequestId, code: number, message: string, data?: unknown): void {
+    this.send({
+      id,
+      error: {
+        code,
+        message,
+        ...(data === undefined ? {} : { data }),
+      },
+    });
+  }
+
   /**
    * Subscribe to server notifications
    * @returns Unsubscribe function
@@ -274,6 +326,21 @@ export class AppServerClient {
 
     return () => {
       this.notificationHandlers.get(method)?.delete(handler);
+    };
+  }
+
+  /**
+   * Subscribe to server requests (JSON-RPC requests sent by app-server to the client)
+   * @returns Unsubscribe function
+   */
+  onRequest(method: string, handler: RequestHandler): () => void {
+    if (!this.requestHandlers.has(method)) {
+      this.requestHandlers.set(method, new Set());
+    }
+    this.requestHandlers.get(method)!.add(handler);
+
+    return () => {
+      this.requestHandlers.get(method)?.delete(handler);
     };
   }
 

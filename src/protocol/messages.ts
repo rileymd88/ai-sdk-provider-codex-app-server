@@ -24,6 +24,15 @@ export interface JSONRPCNotification {
 }
 
 /**
+ * JSON-RPC request initiated by the server (expects a response)
+ */
+export interface JSONRPCServerRequest {
+  id: RequestId;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+/**
  * JSON-RPC success response
  */
 export interface JSONRPCResponse {
@@ -43,7 +52,12 @@ export interface JSONRPCError {
   };
 }
 
-export type JSONRPCMessage = JSONRPCRequest | JSONRPCNotification | JSONRPCResponse | JSONRPCError;
+export type JSONRPCMessage =
+  | JSONRPCRequest
+  | JSONRPCServerRequest
+  | JSONRPCNotification
+  | JSONRPCResponse
+  | JSONRPCError;
 
 // ============ Initialize ============
 
@@ -52,6 +66,9 @@ export interface InitializeParams {
     name: string;
     title?: string;
     version: string;
+  };
+  experimentalCapabilities?: {
+    dynamicToolCall?: boolean;
   };
 }
 
@@ -79,6 +96,12 @@ export type ProtocolSandboxPolicy =
       excludeSlashTmp?: boolean;
     };
 
+export interface DynamicToolSpec {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+}
+
 export interface ThreadStartParams {
   model?: string;
   modelProvider?: string;
@@ -87,6 +110,8 @@ export interface ThreadStartParams {
   sandbox?: ProtocolSandboxMode;
   baseInstructions?: string;
   developerInstructions?: string;
+  dynamicTools?: DynamicToolSpec[] | null;
+  ephemeral?: boolean;
   experimentalRawEvents?: boolean;
   config?: Record<string, unknown>;
 }
@@ -104,6 +129,19 @@ export interface ThreadStartResult {
 export interface ThreadResumeParams {
   threadId?: string;
   path?: string;
+}
+
+export interface DynamicToolCallParams {
+  threadId: string;
+  turnId: string;
+  callId: string;
+  tool: string;
+  arguments: unknown;
+}
+
+export interface DynamicToolCallResponse {
+  success: boolean;
+  output: string;
 }
 
 export interface ThreadForkParams {

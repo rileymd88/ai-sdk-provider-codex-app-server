@@ -75,6 +75,8 @@ export interface TurnError {
 
 export function mapFinishReason(status?: string, error?: TurnError | null): LanguageModelV3FinishReason {
   switch (status) {
+    case 'tool-calls':
+      return { unified: 'tool-calls', raw: status };
     case 'completed':
       return { unified: 'stop', raw: status };
     case 'interrupted':
@@ -172,12 +174,18 @@ export class StreamEmitter {
     });
   }
 
-  emitToolInput(toolCallId: string, toolName: string, input: string, dynamic?: boolean): void {
+  emitToolInput(
+    toolCallId: string,
+    toolName: string,
+    input: string,
+    dynamic?: boolean,
+    providerExecuted = true
+  ): void {
     this.controller.enqueue({
       type: 'tool-input-start',
       id: toolCallId,
       toolName,
-      providerExecuted: true,
+      providerExecuted,
       ...(dynamic ? { dynamic: true } : {}),
     });
     if (input) {
@@ -186,13 +194,19 @@ export class StreamEmitter {
     this.controller.enqueue({ type: 'tool-input-end', id: toolCallId });
   }
 
-  emitToolCall(toolCallId: string, toolName: string, input: string, dynamic?: boolean): void {
+  emitToolCall(
+    toolCallId: string,
+    toolName: string,
+    input: string,
+    dynamic?: boolean,
+    providerExecuted = true
+  ): void {
     this.controller.enqueue({
       type: 'tool-call',
       toolCallId,
       toolName,
       input,
-      providerExecuted: true,
+      providerExecuted,
       ...(dynamic ? { dynamic: true } : {}),
     });
   }

@@ -7,6 +7,9 @@ import type {
   LanguageModelV3CallOptions,
   LanguageModelV3StreamPart,
   LanguageModelV3Content,
+  LanguageModelV3ToolCall,
+  LanguageModelV3ToolResult,
+  LanguageModelV3ToolApprovalRequest,
   SharedV3Warning,
 } from '@ai-sdk/provider';
 import { parseProviderOptions } from '@ai-sdk/provider-utils';
@@ -25,6 +28,10 @@ import type {
 import { providerOptionsSchema } from './types/index.js';
 import type {
   ProtocolApprovalPolicy,
+  DynamicToolCallParams,
+  DynamicToolCallResponse,
+  DynamicToolSpec,
+  RequestId,
   ProtocolSandboxMode,
   ProtocolSandboxPolicy,
   TurnStartParams,
@@ -33,8 +40,10 @@ import {
   buildConfigOverrides,
   mergeSettings,
   convertPrompt,
+  extractPromptToolResults,
   cleanupTempFiles,
   resolveSdkMcpServers,
+  safeJsonStringify,
   stopSdkMcpServers,
 } from './converters/index.js';
 import {
@@ -45,6 +54,26 @@ import {
 import type { SdkMcpServer } from './tools/sdk-mcp-server.js';
 
 const DEFAULT_THREAD_MODE: ThreadMode = 'persistent';
+
+interface PendingDynamicToolCall {
+  requestId: RequestId;
+  callId: string;
+  toolName: string;
+  input: string;
+}
+
+interface PendingDynamicTurn {
+  threadId: string;
+  turnId: string;
+  session: SessionImpl;
+  threadMode: ThreadMode;
+  pendingCalls: Map<string, PendingDynamicToolCall>;
+}
+
+interface DynamicToolBridgeConfig {
+  dynamicTools?: DynamicToolSpec[];
+  toolChoiceInstruction?: string;
+}
 
 function mapApprovalMode(mode?: ApprovalMode): ProtocolApprovalPolicy {
   const validModes: ProtocolApprovalPolicy[] = ['never', 'on-request', 'on-failure', 'untrusted'];
@@ -99,18 +128,79 @@ function buildUnsupportedWarnings(options: LanguageModelV3CallOptions): SharedV3
   add(options.frequencyPenalty, 'frequencyPenalty');
   add(options.stopSequences?.length ? options.stopSequences : undefined, 'stopSequences');
   add((options as { seed?: unknown }).seed, 'seed');
-  add(options.tools?.length ? options.tools : undefined, 'tools');
-  add(options.toolChoice, 'toolChoice');
 
   return warnings;
 }
 
 function buildDeveloperInstructions(
   settings: CodexAppServerSettings,
-  systemPrompt?: string
+  systemPrompt?: string,
+  toolChoiceInstruction?: string
 ): string | undefined {
-  const parts = [settings.baseInstructions, systemPrompt].filter(Boolean) as string[];
+  const parts = [settings.baseInstructions, systemPrompt, toolChoiceInstruction].filter(Boolean) as string[];
   return parts.length ? parts.join('\n\n') : undefined;
+}
+
+function buildDynamicToolBridgeConfig(
+  options: LanguageModelV3CallOptions,
+  warnings: SharedV3Warning[]
+): DynamicToolBridgeConfig {
+  const tools = options.tools ?? [];
+  const functionTools: DynamicToolSpec[] = [];
+
+  for (const tool of tools) {
+    if (tool.type === 'function') {
+      functionTools.push({
+        name: tool.name,
+        description: tool.description ?? `Dynamic tool: ${tool.name}`,
+        inputSchema: tool.inputSchema,
+      });
+      continue;
+    }
+
+    warnings.push({
+      type: 'unsupported',
+      feature: 'tools',
+      details: `Provider tool "${tool.name}" is not supported; only function tools are supported.`,
+    });
+  }
+
+  const toolChoice = options.toolChoice;
+  if (!toolChoice) {
+    return { dynamicTools: functionTools.length ? functionTools : undefined };
+  }
+
+  if (toolChoice.type === 'none') {
+    return {
+      dynamicTools: undefined,
+      toolChoiceInstruction: 'Do not call any tools.',
+    };
+  }
+
+  if (!functionTools.length) {
+    throw new Error('toolChoice was set but no function tools were provided.');
+  }
+
+  if (toolChoice.type === 'required') {
+    return {
+      dynamicTools: functionTools,
+      toolChoiceInstruction:
+        'Tool usage is required. You must call one of the provided tools before the final response.',
+    };
+  }
+
+  if (toolChoice.type === 'tool') {
+    const selected = functionTools.find((tool) => tool.name === toolChoice.toolName);
+    if (!selected) {
+      throw new Error(`toolChoice requested "${toolChoice.toolName}" but that tool was not provided.`);
+    }
+    return {
+      dynamicTools: [selected],
+      toolChoiceInstruction: `Tool usage is required. You must call "${selected.name}" before the final response.`,
+    };
+  }
+
+  return { dynamicTools: functionTools };
 }
 
 /**
@@ -126,6 +216,7 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
 
   private client: AppServerClient | null = null;
   private currentSession: SessionImpl | null = null;
+  private pendingDynamicTurn: PendingDynamicTurn | null = null;
   private activeSdkServers: SdkMcpServer[] = [];
 
   constructor(
@@ -146,7 +237,13 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
     const { stream } = await this.doStream(options);
     const reader = stream.getReader();
     let text = '';
-    let finishReason: Awaited<ReturnType<LanguageModelV3['doGenerate']>>['finishReason'] = { unified: 'other', raw: undefined };
+    const toolCalls: LanguageModelV3ToolCall[] = [];
+    const toolResults: LanguageModelV3ToolResult[] = [];
+    const toolApprovals: LanguageModelV3ToolApprovalRequest[] = [];
+    let finishReason: Awaited<ReturnType<LanguageModelV3['doGenerate']>>['finishReason'] = {
+      unified: 'other',
+      raw: undefined,
+    };
     let usage = createUsage();
     const warnings: SharedV3Warning[] = [];
 
@@ -156,6 +253,12 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
 
       if (value.type === 'text-delta') {
         text += value.delta;
+      } else if (value.type === 'tool-call') {
+        toolCalls.push(value);
+      } else if (value.type === 'tool-result') {
+        toolResults.push(value);
+      } else if (value.type === 'tool-approval-request') {
+        toolApprovals.push(value);
       } else if (value.type === 'stream-start') {
         warnings.push(...value.warnings);
       } else if (value.type === 'finish') {
@@ -164,7 +267,12 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
       }
     }
 
-    const content: LanguageModelV3Content[] = text ? [{ type: 'text', text }] : [];
+    const content: LanguageModelV3Content[] = [
+      ...(text ? [{ type: 'text', text } satisfies LanguageModelV3Content] : []),
+      ...toolCalls,
+      ...toolResults,
+      ...toolApprovals,
+    ];
 
     return {
       content,
@@ -194,7 +302,7 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
       schema: providerOptionsSchema,
     });
     const mergedSettings = mergeSettings(this.settings, providerOptions);
-    const threadMode = mergedSettings.threadMode ?? DEFAULT_THREAD_MODE;
+    const baseThreadMode = mergedSettings.threadMode ?? DEFAULT_THREAD_MODE;
 
     // Resolve SDK MCP servers (starts their HTTP servers)
     const { resolved: resolvedMcpServers, sdkServers } = await resolveSdkMcpServers(
@@ -209,88 +317,143 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
       mcpServers: resolvedMcpServers,
     };
 
-    const { inputs, systemPrompt, warnings: promptWarnings, tempFiles } = convertPrompt(
-      options.prompt,
-      threadMode
-    );
+    const warnings: SharedV3Warning[] = [...buildUnsupportedWarnings(options)];
+    const dynamicToolBridge = buildDynamicToolBridgeConfig(options, warnings);
 
-    const warnings: SharedV3Warning[] = [
-      ...buildUnsupportedWarnings(options),
-      ...promptWarnings,
-    ];
+    const promptToolResults = extractPromptToolResults(options.prompt);
+    const promptToolResultByCallId = new Map(promptToolResults.map((result) => [result.toolCallId, result]));
 
-    const willReuseThread =
-      threadMode !== 'stateless' && (effectiveSettings.resume || this.currentSession?.threadId);
-    if (willReuseThread && systemPrompt) {
-      warnings.push({
-        type: 'other',
-        message: 'System prompt is ignored when reusing an existing thread.',
-      });
-    }
-
-    const outputSchema =
-      options.responseFormat?.type === 'json'
-        ? (options.responseFormat.schema as Record<string, unknown> | undefined)
-        : undefined;
-
+    let threadMode = baseThreadMode;
     let threadId = '';
     let turnId = '';
     let session: SessionImpl;
+    let tempFiles: string[] = [];
+    const pendingToolResponses: Array<{ requestId: RequestId; response: DynamicToolCallResponse }> = [];
 
-    try {
-      if (threadMode === 'stateless') {
-        const threadResult = await client.startThread({
-          model: this.modelId,
-          cwd: effectiveSettings.cwd,
-          approvalPolicy: mapApprovalMode(effectiveSettings.approvalMode),
-          sandbox: mapSandboxMode(effectiveSettings.sandboxMode),
-          developerInstructions: buildDeveloperInstructions(effectiveSettings, systemPrompt),
-          config: buildConfigOverrides(effectiveSettings),
+    const pendingDynamicTurn = this.pendingDynamicTurn;
+    if (pendingDynamicTurn) {
+      threadMode = pendingDynamicTurn.threadMode;
+      threadId = pendingDynamicTurn.threadId;
+      turnId = pendingDynamicTurn.turnId;
+      session = pendingDynamicTurn.session;
+
+      const missingToolResults: string[] = [];
+      for (const [callId, pendingCall] of pendingDynamicTurn.pendingCalls) {
+        const result = promptToolResultByCallId.get(callId);
+        if (!result) {
+          missingToolResults.push(callId);
+          continue;
+        }
+        pendingToolResponses.push({
+          requestId: pendingCall.requestId,
+          response: {
+            success: result.success,
+            output: result.output,
+          },
         });
-        threadId = threadResult.thread.id;
-      } else if (effectiveSettings.resume) {
-        const resumeResult = await client.resumeThread({
-          threadId: effectiveSettings.resume,
-        });
-        threadId = resumeResult.thread.id;
-      } else if (this.currentSession?.threadId) {
-        threadId = this.currentSession.threadId;
-      } else {
-        const threadResult = await client.startThread({
-          model: this.modelId,
-          cwd: effectiveSettings.cwd,
-          approvalPolicy: mapApprovalMode(effectiveSettings.approvalMode),
-          sandbox: mapSandboxMode(effectiveSettings.sandboxMode),
-          developerInstructions: buildDeveloperInstructions(effectiveSettings, systemPrompt),
-          config: buildConfigOverrides(effectiveSettings),
-        });
-        threadId = threadResult.thread.id;
+        pendingDynamicTurn.pendingCalls.delete(callId);
       }
 
-      session = new SessionImpl(client, threadId);
-      this.currentSession = session;
+      if (missingToolResults.length) {
+        throw new Error(
+          `Missing tool results for pending Codex tool calls: ${missingToolResults.join(', ')}.`
+        );
+      }
+    } else {
+      const { inputs, systemPrompt, warnings: promptWarnings, tempFiles: convertedTempFiles } = convertPrompt(
+        options.prompt,
+        threadMode
+      );
+      tempFiles = convertedTempFiles;
+      warnings.push(...promptWarnings);
 
-      this.settings.onSessionCreated?.(session);
+      const willReuseThread =
+        threadMode !== 'stateless' && (effectiveSettings.resume || this.currentSession?.threadId);
+      if (willReuseThread && systemPrompt) {
+        warnings.push({
+          type: 'other',
+          message: 'System prompt is ignored when reusing an existing thread.',
+        });
+      }
+      if (willReuseThread && dynamicToolBridge.dynamicTools?.length) {
+        warnings.push({
+          type: 'other',
+          message:
+            'Dynamic tool definitions are ignored when reusing an existing thread. Start a new thread to update tools.',
+        });
+      }
 
-      const turnParams: TurnStartParams = {
-        threadId,
-        input: inputs,
-        cwd: effectiveSettings.cwd,
-        approvalPolicy: mapApprovalMode(effectiveSettings.approvalMode),
-        sandboxPolicy: toSandboxPolicy(mapSandboxMode(effectiveSettings.sandboxMode)),
-        model: this.modelId,
-      };
+      const outputSchema =
+        options.responseFormat?.type === 'json'
+          ? (options.responseFormat.schema as Record<string, unknown> | undefined)
+          : undefined;
 
-      const effort = mapReasoningEffort(effectiveSettings.reasoningEffort);
-      if (effort) turnParams.effort = effort;
-      if (outputSchema) turnParams.outputSchema = outputSchema;
+      try {
+        if (threadMode === 'stateless') {
+          const threadResult = await client.startThread({
+            model: this.modelId,
+            cwd: effectiveSettings.cwd,
+            approvalPolicy: mapApprovalMode(effectiveSettings.approvalMode),
+            sandbox: mapSandboxMode(effectiveSettings.sandboxMode),
+            developerInstructions: buildDeveloperInstructions(
+              effectiveSettings,
+              systemPrompt,
+              dynamicToolBridge.toolChoiceInstruction
+            ),
+            dynamicTools: dynamicToolBridge.dynamicTools,
+            experimentalRawEvents: true,
+            config: buildConfigOverrides(effectiveSettings),
+          });
+          threadId = threadResult.thread.id;
+        } else if (effectiveSettings.resume) {
+          const resumeResult = await client.resumeThread({
+            threadId: effectiveSettings.resume,
+          });
+          threadId = resumeResult.thread.id;
+        } else if (this.currentSession?.threadId) {
+          threadId = this.currentSession.threadId;
+        } else {
+          const threadResult = await client.startThread({
+            model: this.modelId,
+            cwd: effectiveSettings.cwd,
+            approvalPolicy: mapApprovalMode(effectiveSettings.approvalMode),
+            sandbox: mapSandboxMode(effectiveSettings.sandboxMode),
+            developerInstructions: buildDeveloperInstructions(
+              effectiveSettings,
+              systemPrompt,
+              dynamicToolBridge.toolChoiceInstruction
+            ),
+            dynamicTools: dynamicToolBridge.dynamicTools,
+            experimentalRawEvents: true,
+            config: buildConfigOverrides(effectiveSettings),
+          });
+          threadId = threadResult.thread.id;
+        }
 
-      const turnResult = await client.startTurn(turnParams);
-      turnId = String(turnResult.turn.id);
-      session._setTurnId(turnId);
-    } catch (error) {
-      cleanupTempFiles(tempFiles);
-      throw error;
+        session = new SessionImpl(client, threadId);
+        this.currentSession = session;
+        this.settings.onSessionCreated?.(session);
+
+        const turnParams: TurnStartParams = {
+          threadId,
+          input: inputs,
+          cwd: effectiveSettings.cwd,
+          approvalPolicy: mapApprovalMode(effectiveSettings.approvalMode),
+          sandboxPolicy: toSandboxPolicy(mapSandboxMode(effectiveSettings.sandboxMode)),
+          model: this.modelId,
+        };
+
+        const effort = mapReasoningEffort(effectiveSettings.reasoningEffort);
+        if (effort) turnParams.effort = effort;
+        if (outputSchema) turnParams.outputSchema = outputSchema;
+
+        const turnResult = await client.startTurn(turnParams);
+        turnId = String(turnResult.turn.id);
+        session._setTurnId(turnId);
+      } catch (error) {
+        cleanupTempFiles(tempFiles);
+        throw error;
+      }
     }
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
@@ -304,9 +467,10 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
 
         emitter.emitStreamStart(warnings);
 
-        const cleanup = () => {
+        let closed = false;
+        const cleanup = (preserveSession = false) => {
           cleanupTempFiles(tempFiles);
-          if (threadMode === 'stateless') {
+          if (!preserveSession && threadMode === 'stateless') {
             this.currentSession = null;
           }
         };
@@ -315,24 +479,96 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
           threadId,
           turnId,
           onTurnCompleted: (status, error) => {
+            if (closed) return;
+            closed = true;
             session._setInactive();
             emitter.emitFinish(status, error);
             emitter.close();
             router.unsubscribe();
+            unsubscribeToolCallRequest();
+            if (this.pendingDynamicTurn?.threadId === threadId && this.pendingDynamicTurn?.turnId === turnId) {
+              this.pendingDynamicTurn = null;
+            }
             cleanup();
           },
         });
 
+        const unsubscribeToolCallRequest = client.onRequest('item/tool/call', (request) => {
+          const params = request.params as DynamicToolCallParams | undefined;
+          if (!params) {
+            client.respondError(request.id, -32602, 'Missing params for item/tool/call');
+            return;
+          }
+          if (String(params.threadId) !== threadId || String(params.turnId) !== turnId) {
+            client.respondError(
+              request.id,
+              -32001,
+              `Unexpected item/tool/call request for ${params.threadId}/${params.turnId}; active turn is ${threadId}/${turnId}.`
+            );
+            return;
+          }
+
+          const callId = String(params.callId);
+          const toolName = String(params.tool);
+          const input = safeJsonStringify(params.arguments);
+
+          const pending = this.pendingDynamicTurn ?? {
+            threadId,
+            turnId,
+            session,
+            threadMode,
+            pendingCalls: new Map<string, PendingDynamicToolCall>(),
+          };
+          pending.pendingCalls.set(callId, {
+            requestId: request.id,
+            callId,
+            toolName,
+            input,
+          });
+          this.pendingDynamicTurn = pending;
+
+          emitter.emitToolInput(callId, toolName, input, false, false);
+          emitter.emitToolCall(callId, toolName, input, false, false);
+
+          if (!closed) {
+            closed = true;
+            emitter.emitFinish('tool-calls');
+            emitter.close();
+            router.unsubscribe();
+            unsubscribeToolCallRequest();
+            cleanup(true);
+          }
+        });
+
         router.subscribe();
+        for (const pendingResponse of pendingToolResponses) {
+          client.respondSuccess(pendingResponse.requestId, pendingResponse.response);
+        }
 
         options.abortSignal?.addEventListener('abort', async () => {
+          const activePendingTurn = this.pendingDynamicTurn;
+          if (activePendingTurn?.threadId === threadId && activePendingTurn.turnId === turnId) {
+            for (const pendingCall of activePendingTurn.pendingCalls.values()) {
+              client.respondSuccess(pendingCall.requestId, {
+                success: false,
+                output: 'aborted by client',
+              });
+            }
+            this.pendingDynamicTurn = null;
+          }
+
           try {
             await session.interrupt();
           } catch {
             // Ignore interrupt errors
           }
           router.unsubscribe();
-          emitter.close();
+          unsubscribeToolCallRequest();
+          if (!closed) {
+            closed = true;
+            emitter.emitFinish('interrupted');
+            emitter.close();
+          }
           cleanup();
         });
       },
@@ -350,6 +586,7 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
     this.client?.dispose();
     this.client = null;
     this.currentSession = null;
+    this.pendingDynamicTurn = null;
     // Stop SDK MCP servers
     stopSdkMcpServers(this.activeSdkServers).catch(() => {
       // Ignore cleanup errors
