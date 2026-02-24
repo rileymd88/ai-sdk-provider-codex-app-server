@@ -183,9 +183,10 @@ function buildTranscript(
       }
 
       const text = textParts.join('\n');
-      if (text) {
-        lines.push(`Assistant: ${text}`);
-      }
+      // Omit assistant free-text from the stateless transcript to avoid
+      // the model echoing prior handoff/planning narration instead of
+      // following the current agent's system instructions.
+      void text;
       for (const line of toolLines) {
         lines.push(line);
       }
