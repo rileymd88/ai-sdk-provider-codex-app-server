@@ -319,6 +319,9 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
 
     const warnings: SharedV3Warning[] = [...buildUnsupportedWarnings(options)];
     const dynamicToolBridge = buildDynamicToolBridgeConfig(options, warnings);
+    const allowedDynamicToolNames = new Set(
+      (dynamicToolBridge.dynamicTools ?? []).map((tool) => tool.name)
+    );
 
     const promptToolResults = extractPromptToolResults(options.prompt);
     const promptToolResultByCallId = new Map(promptToolResults.map((result) => [result.toolCallId, result]));
@@ -511,6 +514,14 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
           const callId = String(params.callId);
           const toolName = String(params.tool);
           const input = safeJsonStringify(params.arguments);
+
+          if (allowedDynamicToolNames.size === 0 || !allowedDynamicToolNames.has(toolName)) {
+            client.respondSuccess(request.id, {
+              success: false,
+              output: `Tool "${toolName}" is not available for this call.`,
+            });
+            return;
+          }
 
           const pending = this.pendingDynamicTurn ?? {
             threadId,
