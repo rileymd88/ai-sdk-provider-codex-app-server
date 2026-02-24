@@ -67,6 +67,7 @@ interface PendingDynamicTurn {
   turnId: string;
   session: SessionImpl;
   threadMode: ThreadMode;
+  toolNames: string[];
   pendingCalls: Map<string, PendingDynamicToolCall>;
 }
 
@@ -630,14 +631,22 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
     const pendingToolResponses: Array<{ requestId: RequestId; response: DynamicToolCallResponse }> = [];
 
     const pendingDynamicTurn = this.pendingDynamicTurn;
-    if (pendingDynamicTurn) {
-      threadMode = pendingDynamicTurn.threadMode;
-      threadId = pendingDynamicTurn.threadId;
-      turnId = pendingDynamicTurn.turnId;
-      session = pendingDynamicTurn.session;
+    const hasMatchingToolSet = (pendingTurn: PendingDynamicTurn): boolean => {
+      const pendingToolNames = new Set(pendingTurn.toolNames ?? []);
+      if (pendingToolNames.size !== allowedDynamicToolNames.size) {
+        return false;
+      }
+      for (const toolName of pendingToolNames) {
+        if (!allowedDynamicToolNames.has(toolName)) {
+          return false;
+        }
+      }
+      return true;
+    };
 
+    const collectPendingToolResponses = (pendingTurn: PendingDynamicTurn) => {
       const missingToolResults: string[] = [];
-      for (const [callId, pendingCall] of pendingDynamicTurn.pendingCalls) {
+      for (const [callId, pendingCall] of pendingTurn.pendingCalls) {
         const result = promptToolResultByCallId.get(callId);
         if (!result) {
           missingToolResults.push(callId);
@@ -650,15 +659,45 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
             output: result.output,
           },
         });
-        pendingDynamicTurn.pendingCalls.delete(callId);
+        pendingTurn.pendingCalls.delete(callId);
       }
-
       if (missingToolResults.length) {
         throw new Error(
           `Missing tool results for pending Codex tool calls: ${missingToolResults.join(', ')}.`
         );
       }
-    } else {
+    };
+
+    let reusePendingTurn = false;
+    if (pendingDynamicTurn) {
+      collectPendingToolResponses(pendingDynamicTurn);
+      if (hasMatchingToolSet(pendingDynamicTurn)) {
+        threadMode = pendingDynamicTurn.threadMode;
+        threadId = pendingDynamicTurn.threadId;
+        turnId = pendingDynamicTurn.turnId;
+        session = pendingDynamicTurn.session;
+        reusePendingTurn = true;
+      } else {
+        if (this.settings.verbose) {
+          // eslint-disable-next-line no-console
+          console.debug(
+            `[codex-app-server] instance=${this.instanceId} pending tool set changed; flushing ${pendingToolResponses.length} responses and starting a fresh turn`
+          );
+        }
+        for (const pendingResponse of pendingToolResponses) {
+          client.respondSuccess(pendingResponse.requestId, pendingResponse.response);
+        }
+        pendingToolResponses.length = 0;
+        try {
+          await pendingDynamicTurn.session.interrupt();
+        } catch {
+          // Ignore interrupt errors
+        }
+        this.pendingDynamicTurn = null;
+      }
+    }
+
+    if (!reusePendingTurn) {
       const { inputs, systemPrompt, warnings: promptWarnings, tempFiles: convertedTempFiles } = convertPrompt(
         options.prompt,
         threadMode
@@ -839,6 +878,7 @@ export class CodexAppServerLanguageModel implements LanguageModelV3 {
               turnId,
               session,
               threadMode,
+              toolNames: Array.from(allowedDynamicToolNames),
               pendingCalls: new Map<string, PendingDynamicToolCall>(),
             };
             pending.pendingCalls.set(callId, {
